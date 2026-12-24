@@ -38,7 +38,7 @@ The runtime pipeline (`fdi_bms/`) executes four tightly coupled modules at every
 ## 3. Repository Structure
 
 ```text
-Project-II/
+Fdi_bms/
 ├── fdi_bms/
 │   ├── __init__.py
 │   ├── config.py                  # Verified cell constants, KIT preset, thresholds, FaultMode enum
