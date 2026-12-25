@@ -66,7 +66,7 @@ class FDIBMS:
         res = self.mod1.step(current_a, voltage_v, self._last_t_core_c, dt)
         q_ec = self.mod2.step(current_a, self._last_t_core_c, dt, res.q_joule_w, soc_override=soc_override)
         obs = self.mod3.step(res.q_joule_w + q_ec, t_amb_c, t_surf_meas_c, current_a, voltage_v, dt)
-        cmd = self.mod4.step(res, obs, current_a, t_amb_c + self.mod3.t_amb_tare_k, dt=dt)
+        cmd = self.mod4.step(res, obs, current_a, t_amb_c + self.mod3.t_amb_tare_k, dt=dt, voltage_v=voltage_v)
 
         self._last_t_core_c = obs.t_core_est_c
         return FDIBMSOutput(res=res, q_ec_w=q_ec, obs=obs, cmd=cmd)

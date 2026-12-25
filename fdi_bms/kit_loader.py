@@ -37,12 +37,14 @@ def load_kit_cell(
     ntc_jump_k: float = 3.0,
     min_valid_v: float = 2.0,
     nrows: int | None = None,
+    checkup_ref_csv: str | Path | None = None,
 ) -> KITCellData:
     """
     Load a KIT log_age CSV with fault-preserving hygiene:
       - Preserves all real rig thermal anomalies (Nov 2022 shutdown, Apr 2023 Peltier drop).
-      - Masks asymmetric Check-Up blocks [ct - 26h, ct + 20h] around R0/cap markers,
-        initial 25 C -> pool ramp, disconnects (v < 2.0 V), and post-gap settling.
+      - Masks asymmetric Check-Up blocks [ct - 26h, ct + 20h] around R0/cap markers.
+      - Optional checkup_ref_csv (e.g., 30 s twin) supplies complete Check-Up timestamps
+        when reading a truncated nrows slice of a 1 GB 2 s WLTC file.
     """
     usecols = [
         "timestamp_s",
@@ -77,10 +79,18 @@ def load_kit_cell(
     bad_sensor = (~np.isfinite(t)) | (~np.isfinite(v)) | (~np.isfinite(i)) | (~np.isfinite(ts)) | (v < min_valid_v)
 
     # 2. Asymmetric vectorized Check-Up mask [ct - pre_cu_buffer_s, ct + post_cu_buffer_s]
-    is_cu_marker = np.isfinite(r0) | np.isfinite(cap)
-    cu_mask = np.zeros(n, dtype=bool)
-    if np.any(is_cu_marker):
+    if checkup_ref_csv is not None and str(checkup_ref_csv):
+        ref_df = pd.read_csv(
+            checkup_ref_csv, sep=";", usecols=["timestamp_s", "R0_mOhm", "cap_aged_est_Ah"], engine="c"
+        )
+        ref_cu = ref_df["R0_mOhm"].notna() | ref_df["cap_aged_est_Ah"].notna()
+        cu_times = np.sort(ref_df.loc[ref_cu, "timestamp_s"].to_numpy(dtype=np.float64))
+    else:
+        is_cu_marker = np.isfinite(r0) | np.isfinite(cap)
         cu_times = np.sort(t[is_cu_marker])
+
+    cu_mask = np.zeros(n, dtype=bool)
+    if len(cu_times) > 0:
         idx_r = np.searchsorted(cu_times, t, side="left")
         idx_l = np.searchsorted(cu_times, t, side="right") - 1
         d_to_next = np.where(idx_r < len(cu_times), cu_times[np.minimum(idx_r, len(cu_times) - 1)] - t, np.inf)

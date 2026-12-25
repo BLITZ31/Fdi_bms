@@ -1,4 +1,4 @@
-"""Module 3: Parallel MMAE 2-Node Thermal Observer with Huber, PE, Clean Tare & Asymmetric Rest-dV/dt."""
+"""Module 3: Parallel MMAE 2-Node Thermal Observer with Scale-Invariant Disturbance Bandwidth."""
 
 from collections import deque
 from dataclasses import dataclass
@@ -13,7 +13,7 @@ class ObserverDiagnostics:
     t_surf_est_c: float              # MMAE-blended surface temperature estimate [C]
     prior_innov_h0_k: float          # Un-gameable 1-step-ahead prior innovation of H0 [K]
     r_u_est_k_w: float               # Convective thermal resistance from H_A [K/W]
-    r_cool_norm: float               # (r_u_est / r_u_nom) - 1.0
+    r_cool_norm: float               # (r_u_est / r_u_nom(T_amb)) - 1.0
     q_anom_est_w: float              # Anomalous exothermic heat from H_C [W]
     delta_t_amb_est_k: float         # Ambient setpoint shift from H_amb [K]
     probs: tuple[float, float, float, float]  # (P_H0, P_HA, P_HC, P_Hamb)
@@ -42,6 +42,7 @@ class MMAEThermalObserver:
         self._mix_prior = np.array([0.70, 0.10, 0.10, 0.10], dtype=np.float64)
 
         self._cached_dt: float = -1.0
+        self._cached_ru_nom: float = -1.0
         self._F_nom = np.eye(2, dtype=np.float64)
         self._G_nom = np.zeros((2, 2), dtype=np.float64)
 
@@ -56,15 +57,29 @@ class MMAEThermalObserver:
         self._sim_time_s: float = 0.0
         self._init_filter_states(t_init_c)
 
-    def _init_filter_states(self, t_c: float) -> None:
+    def _eff_thermal_gain_k_w(self, r_u_nom: float) -> float:
+        """
+        Diagnostic-horizon thermal impedance [K/W]:
+            R_eff_diag = R_u * (1 - exp(-tau_diag / ((C_c + C_s) * R_u)))
+        Matches R_u under strong cooling and smoothly bounds to tau_diag / C_tot
+        in the near-adiabatic limit so HC and Hamb share surface-temp bandwidth.
+        """
+        c_tot = self.cell.c_core_j_k + self.cell.c_surf_j_k
+        tau_sys = max(c_tot * r_u_nom, 1.0)
+        return max(r_u_nom * (1.0 - float(np.exp(-self.cfg.dist_horizon_s / tau_sys))), 0.05)
+
+    def _init_filter_states(self, t_c: float, t_amb_c: float | None = None) -> None:
         self.x0 = np.array([t_c, t_c], dtype=np.float64)
         self.P0 = np.diag([1.0, 0.5])
 
-        self.xA = np.array([t_c, t_c, np.log(self.cell.r_u_nom_k_w)], dtype=np.float64)
+        ru_init = self.cell.r_u_nom_at(t_c if t_amb_c is None else t_amb_c)
+        r_eff_init = self._eff_thermal_gain_k_w(ru_init)
+
+        self.xA = np.array([t_c, t_c, np.log(ru_init)], dtype=np.float64)
         self.PA = np.diag([1.0, 0.5, 0.25])
 
         self.xC = np.array([t_c, t_c, 0.0], dtype=np.float64)
-        self.PC = np.diag([1.0, 0.5, 0.15])
+        self.PC = np.diag([1.0, 0.5, 0.50 / (r_eff_init ** 2)])
 
         self.xAmb = np.array([t_c, t_c, 0.0], dtype=np.float64)
         self.PAmb = np.diag([1.0, 0.5, 0.50])
@@ -169,16 +184,25 @@ class MMAEThermalObserver:
     ) -> ObserverDiagnostics:
         c = self.cell
         cfg = self.cfg
+        r_u_nom = c.r_u_nom_at(t_amb_c)
 
-        # Hold fault states cleanly at nominal until one-time BoL rest tare locks
+        # Hold fault states cleanly at nominal until one-time BoL thermally steady rest tare locks
         if not self._tare_locked:
             if abs(current_a) <= cfg.rest_i_thresh_a and abs(t_surf_meas_c - t_amb_c) <= 4.5:
                 self._tare_rest_s += dt
                 self._tare_samples.append(t_surf_meas_c - t_amb_c)
-                if self._tare_rest_s >= cfg.tare_rest_sec_required and len(self._tare_samples) >= 4:
-                    self.t_amb_tare_k = float(np.clip(np.median(self._tare_samples), cfg.tare_min_k, cfg.tare_max_k))
-                    self._tare_locked = True
-                    self._init_filter_states(t_surf_meas_c)
+                if self._tare_rest_s >= cfg.tare_rest_sec_required and len(self._tare_samples) >= 6:
+                    half = len(self._tare_samples) // 2
+                    drift_k = abs(
+                        float(np.median(self._tare_samples[half:]))
+                        - float(np.median(self._tare_samples[:half]))
+                    )
+                    if drift_k <= cfg.tare_max_span_k:
+                        self.t_amb_tare_k = float(
+                            np.clip(np.median(self._tare_samples), cfg.tare_min_k, cfg.tare_max_k)
+                        )
+                        self._tare_locked = True
+                        self._init_filter_states(t_surf_meas_c, t_amb_c)
             else:
                 self._tare_rest_s = 0.0
                 self._tare_samples.clear()
@@ -188,7 +212,7 @@ class MMAEThermalObserver:
                     t_core_est_c=t_surf_meas_c,
                     t_surf_est_c=t_surf_meas_c,
                     prior_innov_h0_k=0.0,
-                    r_u_est_k_w=c.r_u_nom_k_w,
+                    r_u_est_k_w=r_u_nom,
                     r_cool_norm=0.0,
                     q_anom_est_w=0.0,
                     delta_t_amb_est_k=0.0,
@@ -210,19 +234,24 @@ class MMAEThermalObserver:
         self.q_filt_w += a_pe * (max(q_known_w, 0.0) - self.q_filt_w)
         q_exc = max(max(q_known_w, 0.0), self.q_filt_w)
         pe_active = (
-            (q_exc * c.r_u_nom_k_w) >= cfg.pe_min_expected_rise_k
+            (q_exc * r_u_nom) >= cfg.pe_min_expected_rise_k
             and abs(t_surf_meas_c - t_amb_eff) >= cfg.pe_min_delta_t_k
             and voltage_v >= cfg.pe_v_min_v
         )
 
-        if abs(dt - self._cached_dt) > 1.0e-6:
-            self._F_nom, self._G_nom = exact_2node_discretize(dt, c.r_core_k_w, c.r_u_nom_k_w, c.c_core_j_k, c.c_surf_j_k)
+        if abs(dt - self._cached_dt) > 1.0e-6 or abs(r_u_nom - self._cached_ru_nom) > 1.0e-6:
+            self._F_nom, self._G_nom = exact_2node_discretize(dt, c.r_core_k_w, r_u_nom, c.c_core_j_k, c.c_surf_j_k)
             self._cached_dt = dt
+            self._cached_ru_nom = r_u_nom
         F_nom, G_nom = self._F_nom, self._G_nom
         u_nom = np.array([q_known_w, t_amb_eff], dtype=np.float64)
         gu_nom = G_nom @ u_nom
         q_tc = (cfg.q_tc_std_k_per_rt_s ** 2) * dt
         q_ts = (cfg.q_ts_std_k_per_rt_s ** 2) * dt
+
+        # Scale-invariant disturbance noise: HC and Hamb share identical surface-temp mobility
+        r_eff_diag = self._eff_thermal_gain_k_w(r_u_nom)
+        q_anom_std = cfg.q_dist_k_per_rt_s / r_eff_diag
 
         # --- Model 0: H0 (Nominal) ---
         x0_p = F_nom @ self.x0 + gu_nom
@@ -266,7 +295,7 @@ class MMAEThermalObserver:
         PC_p = FC @ self.PC @ FC.T
         PC_p[0, 0] += q_tc
         PC_p[1, 1] += q_ts
-        PC_p[2, 2] += (cfg.q_anom_w_per_rt_s ** 2) * dt
+        PC_p[2, 2] += (q_anom_std ** 2) * dt
         self.xC, self.PC, _, _, llC, huberC = self._huber_update(xC_p, PC_p, self._h3, self._I3, t_surf_meas_c)
         self.xC[2] = float(np.clip(self.xC[2], -0.25, 15.0))
 
@@ -280,7 +309,7 @@ class MMAEThermalObserver:
         PAmb_p = FAmb @ self.PAmb @ FAmb.T
         PAmb_p[0, 0] += q_tc
         PAmb_p[1, 1] += q_ts
-        PAmb_p[2, 2] += (cfg.q_amb_k_per_rt_s ** 2) * dt
+        PAmb_p[2, 2] += (cfg.q_dist_k_per_rt_s ** 2) * dt
         self.xAmb, self.PAmb, _, _, llAmb, huberAmb = self._huber_update(
             xAmb_p, PAmb_p, self._h3, self._I3, t_surf_meas_c
         )
@@ -295,10 +324,11 @@ class MMAEThermalObserver:
             elif abs(rest_t_stat) < 1.5 and float(self.xC[2]) > 0.35:
                 llC_elec = -2.0
 
-        # --- MMAE Posterior Probability Update ---
+       # --- MMAE Posterior Probability Update (dt-invariant Markov retention) ---
         pen = cfg.mmae_parsimony_pen
         log_liks = np.array([ll0, llA - pen, llC - pen + llC_elec, llAmb - pen], dtype=np.float64)
-        prior_p = 0.96 * self.probs + 0.04 * self._mix_prior
+        rho = float(0.96 ** (np.clip(dt, 0.1, 600.0) / 30.0))
+        prior_p = rho * self.probs + (1.0 - rho) * self._mix_prior
         log_post = np.log(np.maximum(prior_p, 1.0e-12)) + log_liks
         log_post -= np.max(log_post)
         post = np.exp(log_post)
@@ -322,7 +352,7 @@ class MMAEThermalObserver:
             t_surf_est_c=t_surf_est,
             prior_innov_h0_k=innov0,
             r_u_est_k_w=r_u_est,
-            r_cool_norm=(r_u_est / c.r_u_nom_k_w) - 1.0,
+            r_cool_norm=(r_u_est / r_u_nom) - 1.0,
             q_anom_est_w=max(0.0, float(self.xC[2])),
             delta_t_amb_est_k=float(self.xAmb[2]),
             probs=(float(self.probs[0]), float(self.probs[1]), float(self.probs[2]), float(self.probs[3])),

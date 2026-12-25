@@ -1,0 +1,4 @@
+event,cell_id,detected,delay_min,peak_dTa_K,amb_recall_pct,false_exo_steps,false_cool_steps,pre_fault_FA_steps
+"Nov 2022 Dew-Point (Pool 2, 25C)",P049_1_S10_C10,True,14.99999999999659,-12.52145277272152,93.05705059203444,0,0,0
+"Nov 2022 Dew-Point (Pool 3, 40C)",P061_1_S16_C09,True,49.00000000000318,-8.077527674286053,91.69662113587347,0,0,0
+Apr 2023 Peltier Drop (Pool 2),P049_1_S10_C10,True,60.999999999971806,-3.71251228320329,99.14499964959002,0,0,0

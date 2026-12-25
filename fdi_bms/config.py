@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from enum import Enum
-
+import numpy as np
 
 class FaultMode(str, Enum):
     HEALTHY = "HEALTHY"
@@ -19,7 +19,8 @@ class CellParams:
     c_core_j_k: float = 33.2          # Core heat capacity C_c [J/K]
     c_surf_j_k: float = 3.2           # Casing heat capacity C_s [J/K]
     r_core_k_w: float = 3.06          # Core-to-surface thermal resistance R_c [K/W]
-    r_u_nom_k_w: float = 3.23         # Nominal external R_u [K/W] (~h=74 W/m^2K on 18650)
+    r_u_nom_k_w: float = 3.23         # Nominal external R_u at 25 C [K/W]
+    r_u_temp_coeff: float = 0.0       # Coolant-viscosity temp coeff [1/K] (0 = constant R_u)
     r_fresh_25c_ohm: float = 0.0256   # Fresh 1 s baseline R_int at 25 C [Ohm]
     alpha_t_per_k: float = 0.0165     # Linear-exponent fallback [1/K]
     ea_over_r_k: float | None = None  # Butler-Volmer charge-transfer Ea/R [K]
@@ -30,6 +31,12 @@ class CellParams:
     nominal_capacity_ah: float = 3.0  # LG HG2 nominal capacity [Ah]
     charge_positive: bool = True      # True if I > 0 means charging (KIT convention)
 
+    def r_u_nom_at(self, t_amb_c: float) -> float:
+        """Nominal external thermal resistance accounting for coolant viscosity vs T_amb."""
+        if self.r_u_temp_coeff == 0.0:
+            return self.r_u_nom_k_w
+        return float(self.r_u_nom_k_w * np.exp(-self.r_u_temp_coeff * (t_amb_c - self.t_ref_c)))
+
     @classmethod
     def kit_hg2(cls) -> "CellParams":
         """TRAIN-split-calibrated KIT LG INR18650HG2 parameters (2s WLTC & 30s cyclic unified)."""
@@ -37,7 +44,8 @@ class CellParams:
             c_core_j_k=33.2,
             c_surf_j_k=3.2,
             r_core_k_w=3.06,
-            r_u_nom_k_w=3.60,         # TRAIN oil-bath R_u midpoint across 0-40 C [K/W]
+            r_u_nom_k_w=3.35,         # TRAIN oil-bath R_u at 25 C [K/W]
+            r_u_temp_coeff=0.015,     # Silicone-oil viscosity curve (4.87@0C, 4.20@10C, 3.35@25C, 2.68@40C)
             r_fresh_25c_ohm=0.0215,   # TRAIN fresh 1 s PULSE baseline [Ohm]
             ea_over_r_k=4400.0,       # Two-term ohmic (62%) + CT Arrhenius (38%, Ea=36.6 kJ/mol)
             w_ct_arrhenius=0.38,
@@ -69,9 +77,9 @@ class ObserverConfig:
     meas_std_k: float = 0.45              # Thermistor + oil-bath ripple 1-sigma [K]
     q_tc_std_k_per_rt_s: float = 0.015    # Core process noise [K / sqrt(s)]
     q_ts_std_k_per_rt_s: float = 0.020    # Surface process noise [K / sqrt(s)]
-    q_log_ru_per_rt_s: float = 0.025      # Random walk on ln(R_u) when PE gate is open
-    q_anom_w_per_rt_s: float = 0.020      # Random walk on Q_anom [W / sqrt(s)]
-    q_amb_k_per_rt_s: float = 0.020       # Random walk on Delta T_amb [K / sqrt(s)]
+    q_log_ru_per_rt_s: float = 0.035      # Random walk on ln(R_u) when PE gate is open
+    q_dist_k_per_rt_s: float = 0.038      # Shared surface-temp disturbance bandwidth [K / sqrt(s)]
+    dist_horizon_s: float = 300.0         # Diagnostic horizon for R_u-normalized Q_anom scaling [s]
 
     ru_min_k_w: float = 0.4
     ru_max_k_w: float = 80.0
@@ -82,13 +90,14 @@ class ObserverConfig:
 
     # Persistency-of-Excitation (PE) gate for R_u updates (requires genuine known heating!)
     pe_min_delta_t_k: float = 0.6         # Min |T_s - T_amb_eff| [K] AND
-    pe_min_expected_rise_k: float = 0.8   # Min Q_exc * R_u_nom [K] AND
+    pe_min_expected_rise_k: float = 1.25   # Min Q_exc * R_u_nom [K] AND
     pe_v_min_v: float = 3.15              # Freeze R_u adaptation in <3.15 V deep-discharge knee
     pe_q_tau_s: float = 180.0             # Excitation memory window [s]
 
     # One-time BoL cold-soak ambient tare (freezes fault states until locked, then resets cleanly)
     enable_startup_tare: bool = False
-    tare_rest_sec_required: float = 300.0 # 5 min settled rest at BoL
+    tare_rest_sec_required: float = 180.0 # 5 min settled rest at BoL
+    tare_max_span_k: float = 0.30
     tare_min_k: float = -1.5
     tare_max_k: float = 3.5
 
@@ -111,13 +120,15 @@ class ProtectionConfig:
     aging_tau_s: float = 300.0            # Smoothing time constant for aging channel [s]
 
     # CUSUM drift allowances (k) and alarm thresholds (h, normalized to 30 s step units)
-    cool_cusum_drift: float = 0.85        # Triggers above 1.85x R_u_nom (~6.7 K/W << 9.6 K/W h=25 fault)
+    cool_cusum_drift: float = 0.90        # Triggers above 1.85x R_u_nom (~6.7 K/W << 9.6 K/W h=25 fault)
     cool_cusum_thresh: float = 6.0
 
-    exo_cusum_drift_w: float = 0.35       # Anomalous heat deadband [W]
-    exo_cusum_thresh_w_steps: float = 14.0
+    exo_cusum_drift_w: float = 0.65            # Unconfirmed thermal-only deadband [W]
+    exo_cusum_drift_confirmed_w: float = 0.25  # Tight deadband when rest dV/dt confirms ISC [W]       
+    exo_cusum_thresh_w_steps: float = 12.0     # Was 14.0
     exo_max_inc_per_30s: float = 0.85
-    exo_max_inc_confirmed: float = 1.50
+    exo_max_inc_confirmed: float = 3.50        # Was 1.50 (catches 0.75-1.0 W soft ISC inside one 10-min rest)
+    exo_max_inc_severe: float = 2.50           # Add: fast trip when Q_anom >= 1.35 W & actively heating
 
     amb_cusum_drift_k: float = 1.6        # Above Pool 0 ripple, below -2.5 K Peltier / Nov 2022 faults
     amb_cusum_thresh_k_steps: float = 10.0

@@ -93,7 +93,8 @@ def evaluate_val_cell(
 ) -> dict:
     path = row["path_2s"] if (use_2s and row["path_2s"]) else row["path_30s"]
     t_pool = float(row["age_temp_C"])
-    data = load_kit_cell(path, row["cell_id"], t_pool, nrows=nrows)
+    ref_cu = row["path_30s"] if (use_2s and row["path_30s"]) else None
+    data = load_kit_cell(path, row["cell_id"], t_pool, nrows=nrows, checkup_ref_csv=ref_cu)
     healthy = healthy_mask_no_rig_faults(data)
 
     # First valid temperature for initialization
